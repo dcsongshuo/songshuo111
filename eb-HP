@@ -1,0 +1,203 @@
+# SKILL
+
+---
+
+## name: hp-price-lookup
+description: 惠普报价速查表（手机端）的重建、数据更新与重新发布。当用户提到「惠普速查表」「惠普报价查询」「hp 速查」「CNB CPC 报价」「更新惠普报价/政策/返款」，或提供 CNB&CPC quotation 报价单 Excel 要求更新到速查表时使用。内含 CNB/CPC/EOL 三标签页的数据结构、Excel 字段映射、一键更新脚本、商桥快照回填、商桥实时库存跳转逻辑和发布流程。
+allowed-tools: Read, Write, Bash, Edit
+
+# 惠普报价速查表（手机端）
+
+面向手机使用的惠普报价速查页，含 **CNB / CPC / EOL（停产）** 三个标签页。到手价 = 提货价 − 返款（12月SO合计）。实时库存通过**跳转到神州商桥库存查询页**实现（不采用云端抓数，原因见「实时库存机制」）。
+
+## 在线地址（发布后保持不变）
+
+| 用途 | 地址 |
+| --- | --- |
+| 惠普速查表 | [https://a8e7da385d89918de.app.workbuddy.host/hp/?sharecode=TTCTVUS74M](https://a8e7da385d89918de.app.workbuddy.host/hp/?sharecode=TTCTVUS74M) |
+| 导航首页 | [https://a8e7da385d89918de.app.workbuddy.host/?sharecode=TTCTVUS74M](https://a8e7da385d89918de.app.workbuddy.host/?sharecode=TTCTVUS74M) |
+
+> `?sharecode=TTCTVUS74M` 是访问凭据，发布或分享时必须完整保留，不能删除。
+
+## 本地文件
+
+- 页面源文件：`/workspace/stocklookup-app/hp/index.html`（单文件，HTML+CSS+JS+数据全内联，较大约 220KB）
+- 发布根目录：`/workspace/stocklookup-app`（惠普在 `hp/`、机械革命在 `q27/`、导航在根）
+- 原始数据：`/root/uploads/2026.12.15 CNB&CPC quotation含成本.xlsx`（每次更新会上传新报价单）
+
+## 数据结构
+
+页面内联 `const TABS = {CNB:[...], CPC:[...], EOL:[...]}`：
+
+| 标签 | 来源 sheet | 条数(参考) | 说明 |
+| --- | --- | --- | --- |
+| CNB | `12月CNB` | 214 | 主力在售，字段最全 |
+| CPC | `12月CPC` | 70 | 台式机/工作站 |
+| EOL | `停产sku` | 284 | 停产清单 |
+
+**CNB 字段字典**（r 为明细行，0-based）：
+
+| 字段 | 含义 | 来源列 |
+| --- | --- | --- |
+| `s` | 系列 | `r[0]` |
+| `p` | P/N | `r[1]` |
+| `m` | Product\_Model | `r[2]` |
+| `c` | CN2-V3 | `r[5]`（`v3` 同此） |
+| `v2` | — | `r[4]` |
+| `t3`/`p3` | 上期 T1/提货价 | `r[6]`/`r[7]` |
+| `v4`/`t4`/`p4` | 本期 T1/返款/提货价 | `r[8]`/`r[9]`/`r[10]` |
+| `so` | 12月SO返款 | `r[34]`，空则 `r[11]` |
+| `n` | 参考成本 | `r[12]` |
+| `r9` | 9月点杀SRP | `r[13]` |
+| `r` | 12月点杀SRP | `r[17]`，空则 `r[14]` |
+| `g` | 配置 | `r[19]` |
+| `col`/`cpu`/`fa` | 颜色/CPU/工厂 | `r[20]`/`r[21]`/`r[22]` |
+| `sob` | SO政策备注 | `r[35]`，取有意义文字 |
+| `q` | 库存快照 | `r[39]`，空则 `r[29]` |
+| `sq`/`sl`/`sst` | 商桥库存快照(数量/明细/状态) | **从旧数据按 P/N 回填，新表无此列** |
+
+**CPC 字段字典**：`p←r[0]`、`m←r[1]`、`g←r[2]`、`c←r[3]`、`so←r[16]空则r[4]`、`pr←r[7]`(12月执行价)、`n←r[5]`(成本)、`mk←r[9]`、`sob←r[17]`、`col/cpu←''`、`q←r[20]空则r[15]`。
+
+**EOL 字段字典**：`s←r[0]`、`p←r[1]`、`m←r[2]`、`c←r[3]`、`r←r[4]`、`k←r[5]`、`g←r[6]`、`col←r[7]`、`cpu←r[8]`、`fa←r[9]`。
+
+> 注意：字段名有历史命名（如 `Q4提货价` 实际挂的是最新提货价），**不要按字面改名**，按上表映射填值即可；页面文案另行同步为最新口径。
+
+## 更新数据流程
+
+每当用户提供新 CNB&CPC 报价单 Excel：
+
+1. 确认路径：`ls -la /root/uploads/*.xlsx`。
+2. 备份：`cp /workspace/stocklookup-app/hp/index.html /tmp/hp_backup.html`。
+3. 跑下方脚本重建 TABS（P/N 匹配回填商桥快照，政策备注取新表有意义文字，否则沿用旧值）：
+
+```python
+import openpyxl, re, json
+hb = open('/tmp/hp_backup.html', encoding='utf-8').read()
+OLDTABS = json.loads(re.search(r'const TABS = (\{.*?\});\n', hb, re.S).group(1))
+oldcnb = {x['p']:x for x in OLDTABS['CNB'] if x.get('p')}
+oldcpc = {x['p']:x for x in OLDTABS['CPC'] if x.get('p')}
+
+f = '/root/uploads/<新的 CNB&CPC quotation.xlsx>'
+wb = openpyxl.load_workbook(f, data_only=True, read_only=True)
+def num(x):
+    try: return round(float(x),2)
+    except: return None
+def s(x): return '' if x is None else str(x).strip()
+def cpu_norm(x):
+    v=s(x).lower()
+    return v if v in ('intel','amd') else ('amd' if 'amd' in v else ('intel' if 'intel' in v else ''))
+
+def sob_new(r, pn):
+    for ci in [35,23,27,25]:
+        v=s(r[ci]) if ci<len(r) else ''
+        if v and v!='0' and len(v)>2: return v.replace('\n',' ')
+    return oldcnb.get(pn,{}).get('sob','')
+
+# CNB
+rows=list(wb['12月CNB'].iter_rows(values_only=True)); cnb=[]
+for r in rows[1:]:
+    if not r[1]: continue
+    pn=s(r[1]); o=oldcnb.get(pn,{})
+    cnb.append({'s':s(r[0]),'p':pn,'m':s(r[2]),'c':num(r[5]),'v2':num(r[4]),'v3':num(r[5]),
+      't3':num(r[6]),'p3':num(r[7]),'v4':num(r[8]),'t4':num(r[9]),'p4':num(r[10]),
+      'so':num(r[34]) if r[34] is not None else num(r[11]),'n':num(r[12]),'r9':num(r[13]),
+      'r':num(r[17]) if r[17] is not None else num(r[14]),'g':s(r[19]),'col':s(r[20]),
+      'cpu':cpu_norm(r[21]),'fa':s(r[22]),'sob':sob_new(r,pn),
+      'q':num(r[39]) if r[39] is not None else num(r[29]),
+      'sq':o.get('sq'),'sl':o.get('sl',[]),'sst':o.get('sst','')})
+# CPC
+rows=list(wb['12月CPC'].iter_rows(values_only=True)); cpc=[]
+for r in rows[1:]:
+    if not r[0]: continue
+    pn=s(r[0]); o=oldcpc.get(pn,{})
+    sob=s(r[17]) if len(r)>17 else ''
+    if not sob or sob=='0': sob=o.get('sob','')
+    cpc.append({'p':pn,'m':s(r[1]),'g':s(r[2]),'c':num(r[3]),
+      'so':num(r[16]) if r[16] is not None else num(r[4]),'pr':num(r[7]),'n':num(r[5]),
+      'mk':s(r[9]),'sob':sob,'col':'','cpu':'',
+      'q':num(r[20]) if r[20] is not None else num(r[15])})
+# EOL
+rows=list(wb['停产sku'].iter_rows(values_only=True)); eol=[]
+for r in rows[1:]:
+    if not r[1]: continue
+    eol.append({'s':s(r[0]),'p':s(r[1]),'m':s(r[2]),'c':num(r[3]),'r':num(r[4]),'k':num(r[5]),
+      'g':s(r[6]),'col':s(r[7]),'cpu':cpu_norm(r[8]),'fa':s(r[9])})
+
+h=open('/workspace/stocklookup-app/hp/index.html',encoding='utf-8').read()
+js=json.dumps({'CNB':cnb,'CPC':cpc,'EOL':eol},ensure_ascii=False,separators=(',',':'))
+h2=re.sub(r'(const TABS = )\{.*?\}(;\n)', lambda x:x.group(1)+js+x.group(2), h, count=1, flags=re.S)
+assert h2!=h, 'TABS 未替换'
+open('/workspace/stocklookup-app/hp/index.html','w',encoding='utf-8').write(h2)
+print('CNB',len(cnb),'CPC',len(cpc),'EOL',len(eol),'| 带快照',sum(1 for d in cnb if d['sq'] is not None))
+```
+
+1. **同步页面文案口径**（数据更新后必做，否则标签和数据对不上）。按需替换：
+
+| 旧文案 | 新文案 |
+| --- | --- |
+| `2026.10 CNB&CPC` | `2026.12 CNB&CPC` |
+| `2026.10 含返款/成本/库存` | `2026.12.15 含返款/成本/库存` |
+| `10月SO合计` | `12月SO合计` |
+| `Q4 提货价` / `Q4提货价` | `27Q1提货价` |
+| `<span>10月返款</span>` | `<span>12月SO</span>` |
+| `['10月返款',d.so,'t']` | `['12月SO',d.so,'t']` |
+| `['Q4 T1',d.t4,'t']` | `['27Q1 T1',d.t4,'t']` |
+| `['8月新CN2',d.c,'']` | `['CN2-V3',d.c,'']` |
+
+1. 本地验证后重新发布。
+
+## 实时库存机制（关键，勿走回头路）
+
+带下划线的型号点击弹层，提供「复制并打开商桥查询」（复制 P/N，在商桥选「厂商物料编号」粘贴）：
+
+- 「查实时」最初是云端后端调 `/api/hp?pn=P/N` 连商桥，但云端没有公司 VPN、连不上内网，接口 HTTP 500 / 超时。
+- 手机拨 VPN 只让手机进内网，碰不到云端服务器，对云端抓数**无效**；手机 JS 直连商桥也会被 CORS + HTTPS→HTTP 混合内容拦截。
+- 唯一可行方案：由**手机浏览器跳转**到商桥页面，让手机自己查。弹层里保留「上次快照」并标注「非实时，仅供参考」。
+
+跳转常量（页面内联 `SHOP_URL`，两次 URL 编码，已去掉个人 `jsessionid`）：
+
+```
+http://neweb.e-bridge.com.cn/#/product/stockSearch?iframeUrl=http%253A%252F%252Feb.e-bridge.com.cn%252Fnewebridge%252FBUSINESS%252Fmain3.jsp&clickLink=
+```
+
+使用前提：手机已拨公司 VPN，且浏览器已登录商桥。
+
+## 本地验证
+
+```bash
+python3 - <<'EOF'
+import asyncio
+from playwright.async_api import async_playwright
+async def main():
+  async with async_playwright() as p:
+    b = await p.chromium.launch(headless=True, args=['--no-sandbox'])
+    pg = await (await b.new_context(viewport={'width':390,'height':844}, is_mobile=True, has_touch=True)).new_page()
+    errs=[]; pg.on('pageerror', lambda e: errs.append(str(e)))
+    await pg.goto('file:///workspace/stocklookup-app/hp/index.html'); await pg.wait_for_timeout(700)
+    tabs = await pg.evaluate("Object.fromEntries(Object.entries(TABS).map(([k,v])=>[k,v.length]))")
+    await pg.locator('.model.lnk').first.click(); await pg.wait_for_timeout(400)
+    href = await pg.locator('#shGo').get_attribute('href')
+    print('TABS:',tabs,'| JS错误:',errs,'| 跳转正常:', 'stockSearch' in (href or ''))
+    await b.close()
+asyncio.run(main())
+EOF
+```
+
+期望：CNB/CPC/EOL 条数正确、无 JS 错误、弹层按钮 href 含 `stockSearch`。
+
+## 发布流程
+
+```bash
+node /root/.codebuddy/skills/sites/scripts/publish.js --dir /workspace/stocklookup-app --language static
+```
+
+- 该沙箱一次只能可靠发布**一个服务**（自启动配置会被覆盖）。惠普和机械革命必须在同一发布根目录、用不同路径（`/hp` 与 `/q27`），一次发布同时覆盖，链接保持不变。
+- 每次发布都需要**当轮明确授权**。
+- 发布后 curl 验证三条路径返回 200，线上 `TABS` 条数与关键字段（如 DK5J9PA 的 `r`/`n`）为新值。
+
+## 注意事项
+
+- 严格区分域名：`neweb`（新前端，无 b）、`newweb`（不对公网开放）、`eb`（旧系统，需 VPN）。
+- 用户会话参数 `jsessionid_eb=...` 绝不能写死进页面。
+- 商桥快照列 `sq/sl/sst` 新报价单里没有，**必须按 P/N 从旧数据回填**，否则筛选功能异常。
+- 政策备注 `sob` 取新表有意义文字，避免出现无意义的 `0`。
