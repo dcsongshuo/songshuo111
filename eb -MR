@@ -1,0 +1,152 @@
+# SKILL
+
+---
+
+## name: mechanical-revolution-lookup
+description: 机械革命报价速查表（手机端）的重建、数据更新与重新发布。当用户提到「机械革命速查表」「机械革命报价速查」「q27 速查」「更新机械革命报价/政策」，或提供机械革命报价单 Excel 要求更新到速查表时使用。内含 89 个型号的数据结构、Excel 字段映射、一键更新脚本、商桥实时库存跳转逻辑和发布流程。
+allowed-tools: Read, Write, Bash, Edit
+
+# 机械革命报价速查表（手机端）
+
+面向手机使用的机械革命报价速查页。价格数据来自线下报价单，实时库存通过**跳转到神州商桥库存查询页**实现（不采用云端抓数，原因见「实时库存机制」）。
+
+## 在线地址（发布后保持不变）
+
+| 用途 | 地址 |
+| --- | --- |
+| 机械革命速查表 | [https://a8e7da385d89918de.app.workbuddy.host/q27/?sharecode=TTCTVUS74M](https://a8e7da385d89918de.app.workbuddy.host/q27/?sharecode=TTCTVUS74M) |
+| 导航首页 | [https://a8e7da385d89918de.app.workbuddy.host/?sharecode=TTCTVUS74M](https://a8e7da385d89918de.app.workbuddy.host/?sharecode=TTCTVUS74M) |
+
+> `?sharecode=TTCTVUS74M` 是访问凭据，发布或分享时必须完整保留，不能删除。
+
+## 本地文件
+
+- 页面源文件：`/workspace/stocklookup-app/q27/index.html`（单文件，HTML+CSS+JS+数据全内联）
+- 发布根目录：`/workspace/stocklookup-app`（机械革命在 `q27/`、惠普在 `hp/`、导航在根）
+- 原始数据：`/root/uploads/机械革命报价单(12.1）.xlsx`（每次更新会上传新报价单，文件名带日期）
+
+## 数据结构
+
+页面内联 `const DATA = [...]`，共 89 条，字段字典：
+
+| 字段 | 含义 | 来源（报价单明细行 r，0-based） |
+| --- | --- | --- |
+| `c` | 分类：游戏本/轻薄本/商用笔记本/台机/显示器 | 由 sheet 名归类（见下） |
+| `k` | DC 物料号 | `r[1]` |
+| `m` | 型号名称 | `r[4]` |
+| `g` | 配置串 | `r[6]` |
+| `a` | 媒体价 | `r[7]` |
+| `r` | 建议零售价 | `r[8]` |
+| `p` | 提货价 | `r[9]` |
+| `sz` | 屏幕尺寸 | `r[5]` |
+
+报价单 sheet 与分类映射：`消费游戏→游戏本`、`消费轻薄→轻薄本`、`商用轻薄→商用笔记本`、`台机→台机`；`TTL` 为汇总表（跳过）。显示器等报价单未收录的型号需**保留原数据**，不要删除。
+
+## 更新数据流程
+
+每当用户提供新机械革命报价单 Excel：
+
+1. 确认文件路径：`ls -la /root/uploads/*.xlsx`，找到机械革命报价单。
+2. 先备份：`cp /workspace/stocklookup-app/q27/index.html /tmp/q27_backup.html`。
+3. 用 P/N（物料号）匹配新旧数据，**只更新报价单收录型号的价格/字段**，其余型号保留。参考脚本：
+
+```python
+import openpyxl, re, json
+m = open('/workspace/stocklookup-app/q27/index.html', encoding='utf-8').read()
+DATA = json.loads(re.search(r'const DATA = (\[.*?\]);\nconst SC', m, re.S).group(1))
+old = {str(d['k']): d for d in DATA}
+
+f = '/root/uploads/<新的机械革命报价单.xlsx>'
+wb = openpyxl.load_workbook(f, data_only=True, read_only=True)
+sheet2cat = {'消费游戏':'游戏本','消费轻薄':'轻薄本','商用轻薄':'商用笔记本','台机':'台机'}
+def num(x):
+    try: return float(x)
+    except: return None
+def s(x): return '' if x is None else str(x).strip()
+
+changed = 0
+for sn, cat in sheet2cat.items():
+    if sn not in wb.sheetnames: continue
+    rows = list(wb[sn].iter_rows(values_only=True))
+    for r in rows[1:]:
+        if not r[1]: continue
+        code = s(r[1])
+        if code not in old: continue
+        o = old[code]
+        newvals = {'c':cat,'k':code,'m':s(r[4]),'g':s(r[6]),
+                   'a':num(r[7]),'r':num(r[8]),'p':num(r[9]),'sz':s(r[5])}
+        if (num(o['a']),num(o['r']),num(o['p'])) != (newvals['a'],newvals['r'],newvals['p']):
+            changed += 1
+        o.update(newvals)
+
+js = json.dumps(DATA, ensure_ascii=False, separators=(',',':'))
+m2 = re.sub(r'(const DATA = )\[.*?\](;\nconst SC)', lambda x:x.group(1)+js+x.group(2), m, count=1, flags=re.S)
+assert m2 != m, 'DATA 未替换'
+open('/workspace/stocklookup-app/q27/index.html','w',encoding='utf-8').write(m2)
+print('更新条数:', changed, '| 总条数:', len(DATA))
+```
+
+1. 更新标题/页脚口径日期，例如 `机械革命报价速查 · 12.1` 改成新报价单日期。
+2. 本地验证（见下）后重新发布。
+
+> 经验：2026-12-15 那次核对发现，报价单(12.1)的 56 个在册型号价格与页面数据**完全一致**，说明该报价单就是现有数据来源；遇到这种情况只需更新标题日期，不要误判为「已更新」。务必先跑差异对比再下结论。
+
+## 实时库存机制（关键，勿走回头路）
+
+页面里每个型号右侧有「查」按钮，点击弹层提供「复制并打开商桥查询」。**不要改回云端抓库存**：
+
+- 「查实时」最初是云端后端调 `/api/stock?code=物料号` 去连商桥，但云端服务器没有公司 VPN、连不上商桥内网（`eb.e-bridge.com.cn` 超时），接口稳定返回 `fetch failed`。
+- 手机拨 VPN 只让手机进内网，碰不到云端服务器，所以对云端抓数**无效**。
+- 手机浏览器 JS 直连商桥接口也会被跨域(CORS)+混合内容(HTTPS→HTTP)拦截。
+- 唯一可行方案：由**手机浏览器跳转**到商桥页面，让手机自己查（VPN 此时生效）。
+
+跳转常量（页面内联 `SHOP_URL`，两次 URL 编码，已去掉个人 `jsessionid` 会话参数，避免写死泄露/过期）：
+
+```
+http://neweb.e-bridge.com.cn/#/product/stockSearch?iframeUrl=http%253A%252F%252Feb.e-bridge.com.cn%252Fnewebridge%252FBUSINESS%252Fmain3.jsp&clickLink=
+```
+
+- `neweb` 是新 EB 前端（公网可达），真正的库存查询是它 iframe 嵌入的旧系统 `eb.e-bridge.com.cn/newebridge/BUSINESS/main3.jsp`（需 VPN+登录）。
+- 用户使用前提：手机已拨公司 VPN，且浏览器已登录商桥；跳转到登录页时登录即可。
+- 复制走 `navigator.clipboard`，失败时降级到 `document.execCommand('copy')`，再失败提示手动复制。
+
+## 本地验证
+
+用无头浏览器（手机视口 390×844）打开 `file:///workspace/stocklookup-app/q27/index.html`，检查：
+
+```bash
+python3 - <<'EOF'
+import asyncio
+from playwright.async_api import async_playwright
+async def main():
+  async with async_playwright() as p:
+    b = await p.chromium.launch(headless=True, args=['--no-sandbox'])
+    pg = await (await b.new_context(viewport={'width':390,'height':844}, is_mobile=True, has_touch=True)).new_page()
+    errs=[]; pg.on('pageerror', lambda e: errs.append(str(e)))
+    await pg.goto('file:///workspace/stocklookup-app/q27/index.html'); await pg.wait_for_timeout(700)
+    n = await pg.evaluate("DATA.length")
+    await pg.locator('.qty[data-live]').first.click(); await pg.wait_for_timeout(400)
+    href = await pg.locator('#shGo').get_attribute('href')
+    print('DATA:',n,'| JS错误:',errs,'| 跳转正常:', 'stockSearch' in (href or ''))
+    await b.close()
+asyncio.run(main())
+EOF
+```
+
+期望：DATA=89、无 JS 错误、弹层「复制并打开商桥查询」按钮的 href 含 `stockSearch`。
+
+## 发布流程
+
+```bash
+node /root/.codebuddy/skills/sites/scripts/publish.js --dir /workspace/stocklookup-app --language static
+```
+
+- 该沙箱一次只能可靠发布**一个服务**（自启动配置会被覆盖）。机械革命和惠普必须放在同一发布根目录、用不同路径区分（`/q27` 与 `/hp`），一次发布同时覆盖两个页面，链接保持不变。
+- 每次发布都需要**当轮明确授权**（发布会覆盖链接背后内容）。
+- 发布后用 curl 验证三条路径均返回 200，且线上 `DATA` 条数/标题口径正确。
+
+## 注意事项
+
+- 严格区分域名：`neweb`（新前端，无 b）、`newweb`（曾测过，不对公网开放）、`eb`（旧系统，需 VPN）。用户给过的是 `neweb`。
+- 用户会话参数 `jsessionid_eb=...` 绝不能写死进页面。
+- 型号、配置、价格原样保留；只改有确凿差异的字段。
